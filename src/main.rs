@@ -83,9 +83,13 @@ enum Commands {
         #[arg(long, value_name = "LENGTH")]
         length: Option<String>,
 
-        /// Print width in dots
-        #[arg(long, default_value = "576")]
-        width: usize,
+        /// Printer model preset (tsp650ii, rpp02n)
+        #[arg(long, default_value = "tsp650ii")]
+        printer: String,
+
+        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n)
+        #[arg(long)]
+        width: Option<usize>,
 
         /// Skip printing title header
         #[arg(long)]
@@ -167,9 +171,13 @@ enum Commands {
         #[arg(long, default_value = "/dev/rfcomm0")]
         device: String,
 
-        /// Print width in dots
-        #[arg(long, default_value = "576")]
-        width: usize,
+        /// Printer model preset (tsp650ii, rpp02n)
+        #[arg(long, default_value = "tsp650ii")]
+        printer: String,
+
+        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n)
+        #[arg(long)]
+        width: Option<usize>,
 
         /// Use golden (deterministic) parameters instead of randomized ones
         #[arg(long)]
@@ -288,6 +296,7 @@ fn run() -> Result<(), EstrellaError> {
             device,
             height,
             length,
+            printer,
             width,
             no_title,
             band,
@@ -313,6 +322,7 @@ fn run() -> Result<(), EstrellaError> {
                 return Ok(());
             }
 
+            let printer_config = parse_printer_config(&printer)?;
             let name = pattern.as_deref().unwrap();
 
             // Handle --list-params: show available parameters for pattern
@@ -343,7 +353,10 @@ fn run() -> Result<(), EstrellaError> {
                 // Print all receipts first
                 for receipt_name in receipt::list_receipts() {
                     println!("Printing receipt: {}", receipt_name);
-                    let receipt_data = receipt::by_name(receipt_name).unwrap();
+                    let receipt_data = receipt::program_by_name(receipt_name)
+                        .unwrap()
+                        .optimize()
+                        .to_bytes_with_config(&printer_config);
                     print_raw_to_device(&device, &receipt_data)?;
                 }
 
@@ -359,9 +372,13 @@ fn run() -> Result<(), EstrellaError> {
                     };
 
                     let (default_width, default_height) = pattern_impl.default_dimensions();
-                    let pattern_width = if width != 576 { width } else { default_width };
+                    let pattern_width = width.unwrap_or(if printer_config.width_dots != 576 {
+                        printer_config.width_dots as usize
+                    } else {
+                        default_width
+                    });
                     let pattern_height = if let Some(ref len) = length {
-                        parse_length_mm(len)?
+                        parse_length_mm(len, &printer_config)?
                     } else {
                         height.unwrap_or(default_height)
                     };
@@ -394,7 +411,7 @@ fn run() -> Result<(), EstrellaError> {
                     );
                     let print_data = program
                         .optimize()
-                        .to_bytes_with_config(&PrinterConfig::TSP650II);
+                        .to_bytes_with_config(&printer_config);
                     print_raw_to_device(&device, &print_data)?;
                 }
 
@@ -406,7 +423,7 @@ fn run() -> Result<(), EstrellaError> {
             if receipt::is_receipt(name) {
                 if raster {
                     // Raster mode: render as full-page raster (no margins)
-                    return print_as_raster(name, png.as_ref(), &device);
+                    return print_as_raster(name, png.as_ref(), &device, &printer_config);
                 }
 
                 if let Some(png_path) = png {
@@ -423,7 +440,10 @@ fn run() -> Result<(), EstrellaError> {
                 }
 
                 println!("Printing {} receipt...", name);
-                let receipt_data = receipt::by_name(name).unwrap();
+                let receipt_data = receipt::program_by_name(name)
+                    .unwrap()
+                    .optimize()
+                    .to_bytes_with_config(&printer_config);
                 print_raw_to_device(&device, &receipt_data)?;
                 println!("Printed successfully!");
                 return Ok(());
@@ -463,9 +483,13 @@ fn run() -> Result<(), EstrellaError> {
 
             // Use pattern's default dimensions if user didn't specify
             let (default_width, default_height) = pattern_impl.default_dimensions();
-            let width = if width != 576 { width } else { default_width };
+            let width = width.unwrap_or(if printer_config.width_dots != 576 {
+                printer_config.width_dots as usize
+            } else {
+                default_width
+            });
             let height = if let Some(ref len) = length {
-                parse_length_mm(len)?
+                parse_length_mm(len, &printer_config)?
             } else {
                 height.unwrap_or(default_height)
             };
@@ -519,7 +543,7 @@ fn run() -> Result<(), EstrellaError> {
             } else {
                 let print_data = program
                     .optimize()
-                    .to_bytes_with_config(&PrinterConfig::TSP650II);
+                    .to_bytes_with_config(&printer_config);
                 print_raw_to_device(&device, &print_data)?;
                 println!("Printed successfully!");
             }
@@ -572,10 +596,13 @@ fn run() -> Result<(), EstrellaError> {
             curve,
             png,
             device,
+            printer,
             width,
             golden,
             dither,
         } => {
+            let printer_config = parse_printer_config(&printer)?;
+            let width = width.unwrap_or(printer_config.width_dots as usize);
             weave_patterns(
                 &pattern_names,
                 &length,
@@ -586,6 +613,7 @@ fn run() -> Result<(), EstrellaError> {
                 width,
                 golden,
                 &dither,
+                &printer_config,
             )?;
         }
 
@@ -730,8 +758,22 @@ fn setup_rfcomm_command(
     }
 }
 
+/// Resolve a CLI printer preset name to a hardware configuration.
+fn parse_printer_config(printer: &str) -> Result<PrinterConfig, EstrellaError> {
+    match printer.trim().to_lowercase().as_str() {
+        "tsp650ii" | "star" | "80mm" => Ok(PrinterConfig::TSP650II),
+        "rpp02n" | "rongta" | "ocpp-m06" | "ocppm06" | "58mm" | "escpos" => {
+            Ok(PrinterConfig::RPP02N)
+        }
+        _ => Err(EstrellaError::Pattern(format!(
+            "Unknown printer '{}'. Use 'tsp650ii' or 'rpp02n'",
+            printer
+        ))),
+    }
+}
+
 /// Parse a length string like "15mm" or "62.5mm" and convert to height in dots.
-fn parse_length_mm(length: &str) -> Result<usize, EstrellaError> {
+fn parse_length_mm(length: &str, config: &PrinterConfig) -> Result<usize, EstrellaError> {
     let length = length.trim().to_lowercase();
     let mm_str = length.strip_suffix("mm").ok_or_else(|| {
         EstrellaError::Pattern(format!(
@@ -750,10 +792,10 @@ fn parse_length_mm(length: &str) -> Result<usize, EstrellaError> {
             "Length must be positive".to_string(),
         ));
     }
-    Ok(PrinterConfig::TSP650II.mm_to_dots(mm) as usize)
+    Ok(config.mm_to_dots(mm) as usize)
 }
 
-/// Print a receipt as a full-page raster (no margins, 576px wide).
+/// Print a receipt as a full-page raster (no margins).
 ///
 /// This renders the receipt to a pixel buffer and prints it as a single raster image.
 /// Useful for testing raster quality vs normal text mode printing.
@@ -761,10 +803,11 @@ fn print_as_raster(
     name: &str,
     png_path: Option<&PathBuf>,
     device: &str,
+    printer_config: &PrinterConfig,
 ) -> Result<(), EstrellaError> {
     use image::{GrayImage, Luma};
 
-    println!("Rendering {} as raster (576px, no margins)...", name);
+    println!("Rendering {} as raster (no margins)...", name);
 
     // Get the program for this receipt
     let program = receipt::program_by_name(name)
@@ -819,7 +862,7 @@ fn print_as_raster(
         program.push(Op::Cut { partial: false });
 
         // Compile to bytes (chunking happens here)
-        let print_data = program.to_bytes();
+        let print_data = program.to_bytes_with_config(printer_config);
         print_raw_to_device(device, &print_data)?;
 
         println!("Printed successfully!");
@@ -1103,6 +1146,7 @@ fn weave_patterns(
     width: usize,
     golden: bool,
     dither_name: &str,
+    printer_config: &PrinterConfig,
 ) -> Result<(), EstrellaError> {
     use image::{GrayImage, Luma};
 
@@ -1113,8 +1157,8 @@ fn weave_patterns(
     }
 
     // Parse length and crossfade
-    let height = parse_length_mm(length)?;
-    let crossfade_pixels = parse_length_mm(crossfade)?;
+    let height = parse_length_mm(length, printer_config)?;
+    let crossfade_pixels = parse_length_mm(crossfade, printer_config)?;
 
     // Parse blend curve
     let blend_curve = BlendCurve::from_str(curve).ok_or_else(|| {
@@ -1213,7 +1257,7 @@ fn weave_patterns(
         program.push(Op::Feed { units: 24 }); // 6mm
         program.push(Op::Cut { partial: false });
 
-        let print_data = program.to_bytes();
+        let print_data = program.to_bytes_with_config(printer_config);
         print_raw_to_device(device, &print_data)?;
         println!("Printed successfully!");
     }
