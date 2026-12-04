@@ -83,11 +83,11 @@ enum Commands {
         #[arg(long, value_name = "LENGTH")]
         length: Option<String>,
 
-        /// Printer model preset (tsp650ii, rpp02n)
+        /// Printer model preset (tsp650ii, rpp02n, ocpp-m06)
         #[arg(long, default_value = "tsp650ii")]
         printer: String,
 
-        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n)
+        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n/ocpp-m06)
         #[arg(long)]
         width: Option<usize>,
 
@@ -143,6 +143,10 @@ enum Commands {
         /// Printer device path
         #[arg(long, default_value = "/dev/rfcomm0")]
         device: String,
+
+        /// Printer model preset (tsp650ii, rpp02n, ocpp-m06)
+        #[arg(long, default_value = "tsp650ii")]
+        printer: String,
     },
 
     /// Blend multiple patterns together with crossfade transitions (like a DJ mix)
@@ -171,11 +175,11 @@ enum Commands {
         #[arg(long, default_value = "/dev/rfcomm0")]
         device: String,
 
-        /// Printer model preset (tsp650ii, rpp02n)
+        /// Printer model preset (tsp650ii, rpp02n, ocpp-m06)
         #[arg(long, default_value = "tsp650ii")]
         printer: String,
 
-        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n)
+        /// Print width in dots (defaults to 576 for tsp650ii, 384 for rpp02n/ocpp-m06)
         #[arg(long)]
         width: Option<usize>,
 
@@ -575,10 +579,16 @@ fn run() -> Result<(), EstrellaError> {
             }
         },
 
-        Commands::Serve { listen, device } => {
+        Commands::Serve {
+            listen,
+            device,
+            printer,
+        } => {
+            let printer_config = parse_printer_config(&printer)?;
             let config = server::ServerConfig {
                 device_path: device,
                 listen_addr: listen,
+                printer_config,
             };
 
             // Create tokio runtime and run the server
@@ -766,7 +776,7 @@ fn parse_printer_config(printer: &str) -> Result<PrinterConfig, EstrellaError> {
             Ok(PrinterConfig::RPP02N)
         }
         _ => Err(EstrellaError::Pattern(format!(
-            "Unknown printer '{}'. Use 'tsp650ii' or 'rpp02n'",
+            "Unknown printer '{}'. Use 'tsp650ii', 'rpp02n', or 'ocpp-m06'",
             printer
         ))),
     }

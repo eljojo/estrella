@@ -32,12 +32,14 @@ use state::{AppState, SESSION_EXPIRATION_SECS};
 /// ## Example
 ///
 /// ```no_run
+/// use estrella::printer::PrinterConfig;
 /// use estrella::server::{serve, ServerConfig};
 ///
 /// # async fn example() -> Result<(), estrella::error::EstrellaError> {
 /// let config = ServerConfig {
 ///     device_path: "/dev/rfcomm0".to_string(),
 ///     listen_addr: "0.0.0.0:8080".to_string(),
+///     printer_config: PrinterConfig::TSP650II,
 /// };
 ///
 /// serve(config).await?;
@@ -101,6 +103,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), EstrellaError> {
     println!("Estrella HTTP server starting...");
     println!("Listening on: {}", config.listen_addr);
     println!("Printer device: {}", config.device_path);
+    println!("Printer width: {} dots", config.printer_config.width_dots);
     println!();
     println!(
         "Open http://{}/ in your browser to print",
