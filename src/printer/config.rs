@@ -95,6 +95,19 @@ impl PrinterConfig {
         max_chunk_rows: 256,
     };
 
+    /// # Rongta RPP02N Configuration
+    ///
+    /// 58mm mobile thermal printer, ESC/POS compatible.
+    /// Print width 48mm = 384 dots at 203 DPI.
+    pub const RPP02N: Self = Self {
+        name: "Rongta RPP02N",
+        width_dots: 384,
+        width_bytes: 48,
+        dpi: 203,
+        band_height: 24,
+        max_chunk_rows: 128,
+    };
+
     /// Calculate dots per millimeter
     ///
     /// ## Example
@@ -181,6 +194,15 @@ mod tests {
         // 80 dots ≈ 10mm
         let mm = config.dots_to_mm(80);
         assert!((mm - 10.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_rpp02n_dimensions() {
+        let config = PrinterConfig::RPP02N;
+        assert_eq!(config.width_dots, 384);
+        assert_eq!(config.width_bytes, 48);
+        assert_eq!(config.width_dots, config.width_bytes * 8);
+        assert!((config.width_mm() - 48.0).abs() < 1.0);
     }
 
     #[test]
