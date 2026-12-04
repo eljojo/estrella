@@ -193,6 +193,7 @@ pub async fn preview(
     };
 
     // Parse parameters
+    let printer_config = state.config.printer_config;
     let rotation = query.rotation;
     let brightness = query.brightness;
     let contrast = query.contrast;
@@ -200,7 +201,14 @@ pub async fn preview(
 
     // Move CPU-intensive work to blocking thread pool
     let png_bytes = tokio::task::spawn_blocking(move || {
-        generate_preview_png(source_image, rotation, brightness, contrast, dither_algo)
+        generate_preview_png(
+            source_image,
+            printer_config,
+            rotation,
+            brightness,
+            contrast,
+            dither_algo,
+        )
     })
     .await
     .map_err(|e| {
@@ -217,12 +225,13 @@ pub async fn preview(
 /// Prepare image for printing: rotate, resize to printer width, adjust brightness/contrast.
 fn prepare_for_print(
     source_image: DynamicImage,
+    printer_config: PrinterConfig,
     rotation: i32,
     brightness: i32,
     contrast: i32,
     filter: FilterType,
 ) -> DynamicImage {
-    let target_width = PrinterConfig::TSP650II.width_dots as u32;
+    let target_width = printer_config.width_dots as u32;
 
     // Rotate first to get correct orientation
     let rotated = match rotation % 360 {
@@ -232,7 +241,7 @@ fn prepare_for_print(
         _ => source_image,
     };
 
-    // Resize to target width (576px)
+    // Resize to target printer width
     let aspect_ratio = rotated.height() as f32 / rotated.width() as f32;
     let target_height = (target_width as f32 * aspect_ratio).round() as u32;
     let resized = rotated.resize(target_width, target_height, filter);
@@ -266,6 +275,7 @@ fn generate_dithered_raster(
 /// Generate a dithered preview PNG (runs on blocking thread pool).
 fn generate_preview_png(
     source_image: DynamicImage,
+    printer_config: PrinterConfig,
     rotation: i32,
     brightness: i32,
     contrast: i32,
@@ -274,6 +284,7 @@ fn generate_preview_png(
     // Use Triangle filter for speed in preview
     let processed = prepare_for_print(
         source_image,
+        printer_config,
         rotation,
         brightness,
         contrast,
@@ -286,6 +297,7 @@ fn generate_preview_png(
 /// Generate raster data for printing (runs on blocking thread pool).
 fn generate_print_raster(
     source_image: DynamicImage,
+    printer_config: PrinterConfig,
     rotation: i32,
     brightness: i32,
     contrast: i32,
@@ -294,6 +306,7 @@ fn generate_print_raster(
     // Use Lanczos3 for print quality
     let processed = prepare_for_print(
         source_image,
+        printer_config,
         rotation,
         brightness,
         contrast,
@@ -324,6 +337,7 @@ pub async fn print(
     };
 
     // Parse parameters
+    let printer_config = state.config.printer_config;
     let rotation = req.rotation;
     let brightness = req.brightness;
     let contrast = req.contrast;
@@ -335,8 +349,14 @@ pub async fn print(
     // Move all CPU-intensive work to blocking thread pool
     let print_result = tokio::task::spawn_blocking(move || {
         // Generate raster data
-        let (width, height, raster_data) =
-            generate_print_raster(source_image, rotation, brightness, contrast, dither_algo);
+        let (width, height, raster_data) = generate_print_raster(
+            source_image,
+            printer_config,
+            rotation,
+            brightness,
+            contrast,
+            dither_algo,
+        );
 
         // Build print command
         use crate::ir::{Op, Program};
@@ -371,7 +391,7 @@ pub async fn print(
         let programs = program.split_for_long_print();
         println!("[photo] Split into {} program(s)", programs.len());
         let mut transport = BluetoothTransport::open(&device_path)?;
-        transport.send_programs(&programs)?;
+        transport.send_programs_with_config(&programs, &printer_config)?;
         Ok::<_, crate::EstrellaError>(())
     })
     .await;

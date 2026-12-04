@@ -1,21 +1,27 @@
 //! # Code Generation
 //!
-//! Converts IR programs to StarPRNT protocol bytes.
+//! Converts IR programs to StarPRNT or ESC/POS protocol bytes.
 
 use super::ops::{BarcodeKind, Op, Program};
-use crate::printer::PrinterConfig;
-use crate::protocol::{barcode, commands, graphics, nv_graphics, text};
+use crate::printer::config::{PrinterConfig, Protocol};
+use crate::protocol::{barcode, commands, escpos, graphics, nv_graphics, text};
 
 impl Program {
-    /// Compile the IR program to StarPRNT bytes.
-    ///
-    /// Uses the default printer config (TSP650II).
+    /// Compile the IR program to bytes using the default printer config (TSP650II).
     pub fn to_bytes(&self) -> Vec<u8> {
         self.to_bytes_with_config(&PrinterConfig::TSP650II)
     }
 
-    /// Compile the IR program to StarPRNT bytes with a specific printer config.
-    pub fn to_bytes_with_config(&self, _config: &PrinterConfig) -> Vec<u8> {
+    /// Compile the IR program to bytes for a specific printer config.
+    pub fn to_bytes_with_config(&self, config: &PrinterConfig) -> Vec<u8> {
+        match config.protocol {
+            Protocol::StarPrnt => self.to_starprnt_bytes(config),
+            Protocol::EscPos => escpos::encode(self, config),
+        }
+    }
+
+    /// Compile the IR program to StarPRNT bytes.
+    fn to_starprnt_bytes(&self, _config: &PrinterConfig) -> Vec<u8> {
         let mut out = Vec::new();
 
         for op in &self.ops {
@@ -95,7 +101,7 @@ impl Program {
                 }
                 Op::SetReduced(enabled) => {
                     if *enabled {
-                        out.extend(text::reduced(1, 1)); // Horizontal and vertical reduction
+                        out.extend(text::reduced(1, 1));
                     } else {
                         out.extend(text::reduced_off());
                     }
@@ -124,8 +130,6 @@ impl Program {
                     height,
                     data,
                 } => {
-                    // Chunk raster images for compatibility
-                    // 256 rows per chunk is the StarPRNT standard
                     let width_bytes = width.div_ceil(8) as usize;
                     let chunk_rows = 256usize;
                     let total_height = *height as usize;
@@ -142,20 +146,16 @@ impl Program {
                     }
                 }
                 Op::Band { width_bytes, data } => {
-                    // Band mode: 24-row chunks with feed after each band
-                    // Matches Python sick.py behavior
                     let band_size = *width_bytes as usize * 24;
 
                     for chunk in data.chunks(band_size) {
                         if chunk.len() == band_size {
                             out.extend(graphics::band(*width_bytes, chunk));
                         } else {
-                            // Pad last band to 24 rows with white
                             let mut padded = chunk.to_vec();
                             padded.resize(band_size, 0x00);
                             out.extend(graphics::band(*width_bytes, &padded));
                         }
-                        // Feed 3mm after each band (12 units = 3mm)
                         out.extend(commands::feed_units(12));
                     }
                 }
@@ -247,7 +247,6 @@ mod tests {
     fn test_init_only() {
         let program = Program::with_init();
         let bytes = program.to_bytes();
-        // Init (ESC @) + SetCodepage CP437 (ESC GS t 1)
         assert_eq!(bytes, vec![0x1B, 0x40, 0x1B, 0x1D, 0x74, 0x01]);
     }
 
@@ -258,7 +257,7 @@ mod tests {
         program.push(Op::Newline);
 
         let bytes = program.to_bytes();
-        assert!(bytes.starts_with(&[0x1B, 0x40])); // Init
+        assert!(bytes.starts_with(&[0x1B, 0x40]));
         assert!(bytes.ends_with(&[b'H', b'e', b'l', b'l', b'o', 0x0A]));
     }
 
@@ -272,14 +271,9 @@ mod tests {
         program.push(Op::SetBold(false));
 
         let bytes = program.to_bytes();
-
-        // Should contain init
         assert!(bytes.starts_with(&[0x1B, 0x40]));
-        // Should contain center align (ESC GS a 1)
         assert!(bytes.windows(4).any(|w| w == [0x1B, 0x1D, 0x61, 0x01]));
-        // Should contain bold on (ESC E)
         assert!(bytes.windows(2).any(|w| w == [0x1B, 0x45]));
-        // Should contain bold off (ESC F)
         assert!(bytes.windows(2).any(|w| w == [0x1B, 0x46]));
     }
 
@@ -289,7 +283,6 @@ mod tests {
         program.push(Op::Cut { partial: false });
 
         let bytes = program.to_bytes();
-        // Full cut with feed: ESC d 2
         assert!(bytes.ends_with(&[0x1B, 0x64, 0x02]));
     }
 
@@ -299,24 +292,21 @@ mod tests {
         program.push(Op::Cut { partial: true });
 
         let bytes = program.to_bytes();
-        // Partial cut with feed: ESC d 3
         assert!(bytes.ends_with(&[0x1B, 0x64, 0x03]));
     }
 
     #[test]
     fn test_feed() {
         let mut program = Program::new();
-        program.push(Op::Feed { units: 20 }); // 5mm
+        program.push(Op::Feed { units: 20 });
 
         let bytes = program.to_bytes();
-        // Feed: ESC J 20
         assert_eq!(bytes, vec![0x1B, 0x4A, 20]);
     }
 
     #[test]
     fn test_raster_graphics() {
         let mut program = Program::new();
-        // Small 8x2 raster (1 byte wide, 2 rows)
         let data = vec![0xFF, 0xAA];
         program.push(Op::Raster {
             width: 8,
@@ -325,7 +315,6 @@ mod tests {
         });
 
         let bytes = program.to_bytes();
-        // Raster command: ESC GS S 1 1 0 2 0 0 data
         assert!(bytes.starts_with(&[0x1B, 0x1D, 0x53]));
     }
 
@@ -339,13 +328,11 @@ mod tests {
         });
 
         let bytes = program.to_bytes();
-        // Should contain QR model command (ESC GS y S 0)
         assert!(
             bytes
                 .windows(5)
                 .any(|w| w == [0x1B, 0x1D, 0x79, 0x53, 0x30])
         );
-        // Should contain QR print command (ESC GS y P)
         assert!(bytes.windows(4).any(|w| w == [0x1B, 0x1D, 0x79, 0x50]));
     }
 
@@ -356,5 +343,22 @@ mod tests {
 
         let bytes = program.to_bytes();
         assert_eq!(bytes, vec![0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn test_escpos_rpp02n() {
+        let mut program = Program::new();
+        program.push(Op::Init);
+        program.push(Op::Raster {
+            width: 384,
+            height: 2,
+            data: vec![0xAA; 96],
+        });
+        program.push(Op::Cut { partial: false });
+
+        let bytes = program.to_bytes_with_config(&PrinterConfig::RPP02N);
+        assert!(bytes.starts_with(&[0x1B, 0x40]));
+        assert!(bytes.windows(4).any(|w| w == [0x1D, 0x76, 0x30, 0x00]));
+        assert!(bytes.ends_with(&[0x1B, 0x64, 0x04]));
     }
 }
