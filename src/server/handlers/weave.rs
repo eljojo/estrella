@@ -1,68 +1,43 @@
-//! Weave API handlers - blending multiple patterns with crossfade transitions.
+//! Pattern API handlers.
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
 };
 use image::{GrayImage, Luma};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 use crate::{
-    printer::PrinterConfig,
-    render::{
-        context::RenderContext,
-        dither,
-        patterns::{self, Pattern},
-        weave::{BlendCurve, Weave},
-    },
+    art::ParamSpec,
+    render::{context::RenderContext, dither, patterns},
     transport::BluetoothTransport,
 };
 
 use super::super::state::AppState;
 
-// Available curves: "linear", "smooth", "ease-in", "ease-out"
-// Hardcoded in frontend - see BlendCurve in src/render/weave.rs for reference
-
-/// A pattern entry in the weave request.
-#[derive(Debug, Deserialize)]
-pub struct WeavePatternEntry {
+/// Pattern information returned by the API.
+#[derive(Debug, Serialize)]
+pub struct PatternInfo {
     pub name: String,
-    #[serde(default)]
     pub params: HashMap<String, String>,
+    pub specs: Vec<ParamSpec>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-/// Request body for weave preview/print.
+/// Query parameters for preview endpoint.
 #[derive(Debug, Deserialize)]
-pub struct WeaveRequest {
+pub struct PreviewQuery {
     pub length_mm: f32,
-    #[serde(default = "default_crossfade")]
-    pub crossfade_mm: f32,
-    #[serde(default = "default_curve")]
-    pub curve: String,
     #[serde(default = "default_dither")]
     pub dither: String,
+    /// Mode is accepted but not used for preview (only affects printing).
     #[serde(default = "default_mode")]
+    #[allow(dead_code)]
     pub mode: String,
-    pub patterns: Vec<WeavePatternEntry>,
-    #[serde(default = "default_true")]
-    pub cut: bool,
-    #[serde(default = "default_true")]
-    pub print_details: bool,
-}
-
-fn default_crossfade() -> f32 {
-    30.0
-}
-
-fn default_curve() -> String {
-    "smooth".to_string()
+    #[serde(flatten)]
+    pub params: HashMap<String, String>,
 }
 
 fn default_dither() -> String {
@@ -73,18 +48,95 @@ fn default_mode() -> String {
     "raster".to_string()
 }
 
-/// POST /api/weave/preview - Generate PNG preview of blended patterns.
+fn default_true() -> bool {
+    true
+}
+
+/// Form data for print endpoint.
+#[derive(Debug, Deserialize)]
+pub struct PatternPrintForm {
+    pub length_mm: f32,
+    #[serde(default = "default_dither")]
+    pub dither: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub params: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub cut: bool,
+    #[serde(default = "default_true")]
+    pub print_details: bool,
+}
+
+/// GET /api/patterns - List all pattern names.
+pub async fn list() -> Json<Vec<&'static str>> {
+    Json(patterns::list_patterns().to_vec())
+}
+
+/// GET /api/patterns/:name/params - Get golden default params for a pattern.
+pub async fn params(Path(name): Path<String>) -> Result<Json<PatternInfo>, StatusCode> {
+    let pattern = patterns::by_name_golden(&name).ok_or(StatusCode::NOT_FOUND)?;
+
+    let params: HashMap<String, String> = pattern
+        .list_params()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+
+    let specs = pattern.param_specs();
+
+    Ok(Json(PatternInfo {
+        name: pattern.name().to_string(),
+        params,
+        specs,
+    }))
+}
+
+/// POST /api/patterns/:name/randomize - Get randomized params for a pattern.
+pub async fn randomize(Path(name): Path<String>) -> Result<Json<PatternInfo>, StatusCode> {
+    let pattern = patterns::by_name_random(&name).ok_or(StatusCode::NOT_FOUND)?;
+
+    let params: HashMap<String, String> = pattern
+        .list_params()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+
+    let specs = pattern.param_specs();
+
+    Ok(Json(PatternInfo {
+        name: pattern.name().to_string(),
+        params,
+        specs,
+    }))
+}
+
+/// GET /api/patterns/:name/preview - Generate PNG preview.
 pub async fn preview(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<WeaveRequest>,
+    Path(name): Path<String>,
+    Query(query): Query<PreviewQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    if req.patterns.len() < 2 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Weave requires at least 2 patterns".to_string(),
-        ));
+    let mut pattern = patterns::by_name_golden(&name).ok_or((
+        StatusCode::NOT_FOUND,
+        format!("Pattern '{}' not found", name),
+    ))?;
+
+    // Apply custom params (skip the known query params)
+    for (param_name, param_value) in &query.params {
+        if param_name != "length_mm" && param_name != "dither" && param_name != "mode" {
+            pattern
+                .set_param(param_name, param_value)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid param: {}", e)))?;
+        }
     }
 
+    // Calculate dimensions
+    let config = state.config.printer_config;
+    let width = config.width_dots as usize;
+    let height = config.mm_to_dots(query.length_mm) as usize;
+
+    // Prepare pattern (async — handles I/O like image downloads)
     let ctx = RenderContext::new(
         reqwest::Client::builder()
             .user_agent("estrella/0.1")
@@ -98,43 +150,13 @@ pub async fn preview(
         state.photo_sessions.clone(),
         state.intensity_cache.clone(),
     );
-
-    // Calculate dimensions (needed for prepare)
-    let config = PrinterConfig::TSP650II;
-    let width = config.width_dots as usize;
-    let height = config.mm_to_dots(req.length_mm) as usize;
-
-    // Load, configure, and prepare patterns
-    let mut pattern_impls: Vec<Box<dyn Pattern>> = Vec::new();
-    for entry in &req.patterns {
-        let mut pattern = patterns::by_name_golden(&entry.name).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Pattern '{}' not found", entry.name),
-            )
-        })?;
-
-        for (param_name, param_value) in &entry.params {
-            pattern
-                .set_param(param_name, param_value)
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid param: {}", e)))?;
-        }
-
-        pattern
-            .prepare(width, height, &ctx)
-            .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Prepare failed: {}", e)))?;
-
-        pattern_impls.push(pattern);
-    }
-
-    let crossfade_pixels = config.mm_to_dots(req.crossfade_mm) as usize;
-
-    // Parse curve
-    let blend_curve = BlendCurve::from_str(&req.curve).unwrap_or(BlendCurve::Smooth);
+    pattern
+        .prepare(width, height, &ctx)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Prepare failed: {}", e)))?;
 
     // Parse dithering algorithm
-    let dither_algo = match req.dither.to_lowercase().as_str() {
+    let dither_algo = match query.dither.to_lowercase().as_str() {
         "none" | "threshold" => dither::DitheringAlgorithm::None,
         "floyd-steinberg" | "floyd_steinberg" | "fs" => dither::DitheringAlgorithm::FloydSteinberg,
         "atkinson" => dither::DitheringAlgorithm::Atkinson,
@@ -142,19 +164,8 @@ pub async fn preview(
         _ => dither::DitheringAlgorithm::Bayer,
     };
 
-    // Create the weave
-    let pattern_refs: Vec<&dyn Pattern> = pattern_impls.iter().map(|p| p.as_ref()).collect();
-    let weave = Weave::new(pattern_refs)
-        .crossfade_pixels(crossfade_pixels)
-        .curve(blend_curve);
-
-    // Render using dithering
-    let raster_data = dither::generate_raster(
-        width,
-        height,
-        |x, y, w, h| weave.intensity(x, y, w, h),
-        dither_algo,
-    );
+    // Render pattern
+    let raster_data = patterns::render(pattern.as_ref(), width, height, dither_algo);
     let width_bytes = width.div_ceil(8);
 
     // Convert to PNG
@@ -181,20 +192,35 @@ pub async fn preview(
     Ok(([(header::CONTENT_TYPE, "image/png")], png_bytes))
 }
 
-/// POST /api/weave/print - Print the blended patterns.
+/// POST /api/patterns/:name/print - Print the pattern.
 pub async fn print(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<WeaveRequest>,
+    Path(name): Path<String>,
+    Json(form): Json<PatternPrintForm>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    if req.patterns.len() < 2 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(
-                serde_json::json!({"success": false, "error": "Weave requires at least 2 patterns"}),
-            ),
-        ));
+    let mut pattern = patterns::by_name_golden(&name).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"success": false, "error": "Pattern not found"})),
+        )
+    })?;
+
+    // Apply custom params
+    for (param_name, param_value) in &form.params {
+        pattern.set_param(param_name, param_value).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"success": false, "error": e})),
+            )
+        })?;
     }
 
+    // Calculate dimensions
+    let config = state.config.printer_config;
+    let width = config.width_dots as usize;
+    let height = config.mm_to_dots(form.length_mm) as usize;
+
+    // Prepare pattern (async — handles I/O like image downloads)
     let ctx = RenderContext::new(
         reqwest::Client::builder()
             .user_agent("estrella/0.1")
@@ -206,47 +232,15 @@ pub async fn print(
         state.photo_sessions.clone(),
         state.intensity_cache.clone(),
     );
-
-    // Calculate dimensions (needed for prepare)
-    let config = PrinterConfig::TSP650II;
-    let width = config.width_dots as usize;
-    let height = config.mm_to_dots(req.length_mm) as usize;
-    let crossfade_pixels = config.mm_to_dots(req.crossfade_mm) as usize;
-
-    // Load, configure, and prepare patterns
-    let mut pattern_impls: Vec<Box<dyn Pattern>> = Vec::new();
-    for entry in &req.patterns {
-        let mut pattern = patterns::by_name_golden(&entry.name).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"success": false, "error": format!("Pattern '{}' not found", entry.name)})),
-            )
-        })?;
-
-        for (param_name, param_value) in &entry.params {
-            pattern.set_param(param_name, param_value).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"success": false, "error": format!("Invalid param: {}", e)})),
-                )
-            })?;
-        }
-
-        pattern.prepare(width, height, &ctx).await.map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"success": false, "error": format!("Prepare failed: {}", e)})),
-            )
-        })?;
-
-        pattern_impls.push(pattern);
-    }
-
-    // Parse curve
-    let blend_curve = BlendCurve::from_str(&req.curve).unwrap_or(BlendCurve::Smooth);
+    pattern.prepare(width, height, &ctx).await.map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"success": false, "error": format!("Prepare failed: {}", e)})),
+        )
+    })?;
 
     // Parse dithering algorithm
-    let dither_algo = match req.dither.to_lowercase().as_str() {
+    let dither_algo = match form.dither.to_lowercase().as_str() {
         "none" | "threshold" => dither::DitheringAlgorithm::None,
         "floyd-steinberg" | "floyd_steinberg" | "fs" => dither::DitheringAlgorithm::FloydSteinberg,
         "atkinson" => dither::DitheringAlgorithm::Atkinson,
@@ -254,19 +248,8 @@ pub async fn print(
         _ => dither::DitheringAlgorithm::Bayer,
     };
 
-    // Create the weave
-    let pattern_refs: Vec<&dyn Pattern> = pattern_impls.iter().map(|p| p.as_ref()).collect();
-    let weave = Weave::new(pattern_refs)
-        .crossfade_pixels(crossfade_pixels)
-        .curve(blend_curve);
-
-    // Render using dithering
-    let raster_data = dither::generate_raster(
-        width,
-        height,
-        |x, y, w, h| weave.intensity(x, y, w, h),
-        dither_algo,
-    );
+    // Render pattern
+    let raster_data = patterns::render(pattern.as_ref(), width, height, dither_algo);
 
     // Build print command based on mode
     use crate::document::{Divider, Text};
@@ -275,7 +258,29 @@ pub async fn print(
     let mut program = Program::new();
     program.push(Op::Init);
 
-    if req.mode == "band" {
+    // Print title if details enabled
+    if form.print_details {
+        // Title
+        let title = Text {
+            content: pattern.name().to_string(),
+            center: true,
+            bold: true,
+            size: [3, 2],
+            ..Default::default()
+        };
+        let mut title_ops = Vec::new();
+        title.emit(&mut title_ops);
+        program.extend(title_ops);
+        program.push(Op::Newline);
+
+        // Divider
+        let divider = Divider::default();
+        let mut divider_ops = Vec::new();
+        divider.emit(&mut divider_ops);
+        program.extend(divider_ops);
+    }
+
+    if form.mode == "band" {
         program.push(Op::Band {
             width_bytes: (width / 8) as u8,
             data: raster_data,
@@ -288,64 +293,55 @@ pub async fn print(
         });
     }
 
-    // For success message
-    let pattern_names: Vec<&str> = req.patterns.iter().map(|p| p.name.as_str()).collect();
-    let pattern_list = pattern_names.join(" -> ");
-
-    // Print details at bottom if enabled
-    if req.print_details {
+    // Print parameters if details enabled
+    if form.print_details {
         let divider = Divider::default();
         let mut divider_ops = Vec::new();
         divider.emit(&mut divider_ops);
         program.extend(divider_ops);
 
-        // Each pattern with its params
-        for (i, entry) in req.patterns.iter().enumerate() {
-            let params_str = if entry.params.is_empty() {
-                String::new()
-            } else {
-                let params: Vec<String> = entry
-                    .params
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect();
-                format!(" ({})", params.join(", "))
-            };
-            let line = format!("{}. {}{}", i + 1, entry.name, params_str);
-            let text = Text {
-                content: line,
+        // Parameters
+        let params_list = pattern.list_params();
+        if !params_list.is_empty() {
+            let params_text = params_list
+                .iter()
+                .map(|(k, v)| format!("{}={}", k, v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params = Text {
+                content: params_text,
+                center: true,
                 size: [0, 0],
                 ..Default::default()
             };
-            let mut text_ops = Vec::new();
-            text.emit(&mut text_ops);
-            program.extend(text_ops);
+            let mut params_ops = Vec::new();
+            params.emit(&mut params_ops);
+            program.extend(params_ops);
             program.push(Op::Newline);
         }
     }
 
     program.push(Op::Feed { units: 24 }); // 6mm
 
-    if req.cut {
+    if form.cut {
         program.push(Op::Cut { partial: false });
     }
 
     // Split for long print and send to printer
     let device_path = state.config.device_path.clone();
+    let printer_config = state.config.printer_config;
+    let pattern_name = name.clone();
 
     println!(
-        "[weave] Print request: {} patterns, {}x{} pixels, mode={}",
-        pattern_names.len(),
-        width,
-        height,
-        req.mode
+        "[patterns] Print request: pattern={}, {}x{} pixels, mode={}",
+        pattern_name, width, height, form.mode
     );
 
     let print_result = tokio::task::spawn_blocking(move || {
         let programs = program.split_for_long_print();
-        println!("[weave] Split into {} program(s)", programs.len());
+        println!("[patterns] Split into {} program(s)", programs.len());
         let mut transport = BluetoothTransport::open(&device_path)?;
-        transport.send_programs(&programs)?;
+        transport.send_programs_with_config(&programs, &printer_config)?;
         Ok::<_, crate::EstrellaError>(())
     })
     .await;
@@ -353,7 +349,7 @@ pub async fn print(
     match print_result {
         Ok(Ok(())) => Ok(Json(serde_json::json!({
             "success": true,
-            "message": format!("Weave printed: {}", pattern_list)
+            "message": format!("Pattern '{}' printed successfully", name)
         }))),
         Ok(Err(e)) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
