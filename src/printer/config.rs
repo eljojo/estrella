@@ -4,9 +4,10 @@
 //!
 //! ## Supported Printers
 //!
-//! | Model | Width (dots) | Resolution | Band Height |
-//! |-------|--------------|------------|-------------|
-//! | TSP650II | 576 | 203 DPI | 24 rows |
+//! | Model | Width (dots) | Resolution | Band Height | Protocol |
+//! |-------|--------------|------------|-------------|----------|
+//! | TSP650II | 576 | 203 DPI | 24 rows | StarPRNT |
+//! | RPP02N | 384 | 203 DPI | 24 rows | ESC/POS |
 //!
 //! ## Usage
 //!
@@ -19,31 +20,16 @@
 //!          config.width_bytes);
 //! ```
 
+/// Command language spoken by the thermal printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    StarPrnt,
+    EscPos,
+}
+
 /// # Printer Configuration
 ///
 /// Defines the hardware characteristics of a thermal printer.
-///
-/// ## Physical Properties
-///
-/// - **width_dots**: Maximum printable width in dots (pixels)
-/// - **width_bytes**: Width in bytes (width_dots / 8)
-/// - **dpi**: Resolution in dots per inch
-/// - **band_height**: Height of one graphics band (ESC k command)
-///
-/// ## Bluetooth Tuning
-///
-/// - **max_chunk_rows**: Maximum rows per raster command over Bluetooth
-///
-/// ## Calculations
-///
-/// ```text
-/// dots_per_mm = dpi / 25.4
-/// width_mm = width_dots / dots_per_mm
-///
-/// For TSP650II:
-///   dots_per_mm = 203 / 25.4 ≈ 8
-///   width_mm = 576 / 8 = 72mm
-/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct PrinterConfig {
     /// Printer model name
@@ -61,31 +47,20 @@ pub struct PrinterConfig {
     /// Band height for ESC k command (always 24 for StarPRNT)
     pub band_height: u16,
 
-    /// Maximum rows per raster chunk (for Bluetooth buffer limits)
+    /// Maximum rows per raster chunk (for Bluetooth/serial buffer limits)
     pub max_chunk_rows: u16,
+
+    /// Command protocol spoken by the printer
+    pub protocol: Protocol,
+
+    /// Whether the printer has a built-in automatic paper cutter
+    pub has_cutter: bool,
 }
 
 impl PrinterConfig {
     /// # Star TSP650II Configuration
     ///
     /// 80mm paper width thermal receipt printer.
-    ///
-    /// ## Specifications
-    ///
-    /// | Property | Value |
-    /// |----------|-------|
-    /// | Paper width | 80mm |
-    /// | Print width | 72mm (576 dots) |
-    /// | Resolution | 203 DPI |
-    /// | Interface | Bluetooth/USB/Serial |
-    /// | Cutter | Auto-cutter (full/partial) |
-    ///
-    /// ## Print Area
-    ///
-    /// ```text
-    /// ├── 4mm ──┼────── 72mm printable ──────┼── 4mm ──┤
-    /// │ margin  │         576 dots           │ margin  │
-    /// ```
     pub const TSP650II: Self = Self {
         name: "Star TSP650II",
         width_dots: 576,
@@ -93,18 +68,26 @@ impl PrinterConfig {
         dpi: 203,
         band_height: 24,
         max_chunk_rows: 256,
+        protocol: Protocol::StarPrnt,
+        has_cutter: true,
+    };
+
+    /// # Rongta RPP02N Configuration
+    ///
+    /// 58mm mobile thermal printer, ESC/POS compatible.
+    /// Print width 48mm = 384 dots at 203 DPI.
+    pub const RPP02N: Self = Self {
+        name: "Rongta RPP02N",
+        width_dots: 384,
+        width_bytes: 48,
+        dpi: 203,
+        band_height: 24,
+        max_chunk_rows: 128,
+        protocol: Protocol::EscPos,
+        has_cutter: false,
     };
 
     /// Calculate dots per millimeter
-    ///
-    /// ## Example
-    ///
-    /// ```
-    /// use estrella::printer::PrinterConfig;
-    ///
-    /// let config = PrinterConfig::TSP650II;
-    /// assert!((config.dots_per_mm() - 8.0).abs() < 0.1);
-    /// ```
     #[inline]
     pub fn dots_per_mm(&self) -> f32 {
         self.dpi as f32 / 25.4
@@ -149,13 +132,14 @@ mod tests {
         assert_eq!(config.width_dots, 576);
         assert_eq!(config.width_bytes, 72);
         assert_eq!(config.width_dots, config.width_bytes * 8);
+        assert_eq!(config.protocol, Protocol::StarPrnt);
+        assert!(config.has_cutter);
     }
 
     #[test]
     fn test_dots_per_mm() {
         let config = PrinterConfig::TSP650II;
         let dpmm = config.dots_per_mm();
-        // 203 DPI ≈ 8 dots/mm
         assert!((dpmm - 8.0).abs() < 0.1);
     }
 
@@ -163,14 +147,12 @@ mod tests {
     fn test_width_mm() {
         let config = PrinterConfig::TSP650II;
         let width = config.width_mm();
-        // 576 dots / 8 dpmm = 72mm
         assert!((width - 72.0).abs() < 1.0);
     }
 
     #[test]
     fn test_mm_to_dots() {
         let config = PrinterConfig::TSP650II;
-        // 10mm ≈ 80 dots
         let dots = config.mm_to_dots(10.0);
         assert!((dots as i32 - 80).abs() < 2);
     }
@@ -178,9 +160,19 @@ mod tests {
     #[test]
     fn test_dots_to_mm() {
         let config = PrinterConfig::TSP650II;
-        // 80 dots ≈ 10mm
         let mm = config.dots_to_mm(80);
         assert!((mm - 10.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_rpp02n_dimensions() {
+        let config = PrinterConfig::RPP02N;
+        assert_eq!(config.width_dots, 384);
+        assert_eq!(config.width_bytes, 48);
+        assert_eq!(config.width_dots, config.width_bytes * 8);
+        assert!((config.width_mm() - 48.0).abs() < 1.0);
+        assert_eq!(config.protocol, Protocol::EscPos);
+        assert!(!config.has_cutter);
     }
 
     #[test]

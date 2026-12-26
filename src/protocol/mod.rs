@@ -49,3 +49,4 @@ pub mod cp437;
 pub mod graphics;
 pub mod nv_graphics;
 pub mod text;
+pub mod escpos;

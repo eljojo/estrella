@@ -45,7 +45,7 @@ pub async fn print(State(state): State<Arc<AppState>>, Json(form): Json<ReceiptF
     }
 
     // Build the receipt data
-    let receipt_data = build_receipt(&form).to_bytes();
+    let receipt_data = build_receipt(&form).to_bytes_with_config(&state.config.printer_config);
 
     // Print to device (blocking operation, run in separate thread)
     let device_path = state.config.device_path.clone();

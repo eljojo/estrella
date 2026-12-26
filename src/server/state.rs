@@ -1,5 +1,6 @@
 //! Server state and configuration.
 
+use crate::printer::PrinterConfig;
 use image::DynamicImage;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -14,6 +15,8 @@ pub struct ServerConfig {
     pub device_path: String,
     /// Address to listen on (e.g., "0.0.0.0:8080")
     pub listen_addr: String,
+    /// Printer hardware configuration
+    pub printer_config: PrinterConfig,
 }
 
 /// Cache key for rendered intensity buffers.

@@ -12,7 +12,6 @@ use std::{collections::HashMap, io::Cursor, sync::Arc};
 
 use crate::{
     art::ParamSpec,
-    printer::PrinterConfig,
     render::{context::RenderContext, dither, patterns},
     transport::BluetoothTransport,
 };
@@ -133,7 +132,7 @@ pub async fn preview(
     }
 
     // Calculate dimensions
-    let config = PrinterConfig::TSP650II;
+    let config = state.config.printer_config;
     let width = config.width_dots as usize;
     let height = config.mm_to_dots(query.length_mm) as usize;
 
@@ -217,7 +216,7 @@ pub async fn print(
     }
 
     // Calculate dimensions
-    let config = PrinterConfig::TSP650II;
+    let config = state.config.printer_config;
     let width = config.width_dots as usize;
     let height = config.mm_to_dots(form.length_mm) as usize;
 
@@ -330,6 +329,7 @@ pub async fn print(
 
     // Split for long print and send to printer
     let device_path = state.config.device_path.clone();
+    let printer_config = state.config.printer_config;
     let pattern_name = name.clone();
 
     println!(
@@ -341,7 +341,7 @@ pub async fn print(
         let programs = program.split_for_long_print();
         println!("[patterns] Split into {} program(s)", programs.len());
         let mut transport = BluetoothTransport::open(&device_path)?;
-        transport.send_programs(&programs)?;
+        transport.send_programs_with_config(&programs, &printer_config)?;
         Ok::<_, crate::EstrellaError>(())
     })
     .await;

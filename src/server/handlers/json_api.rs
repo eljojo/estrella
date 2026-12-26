@@ -131,7 +131,7 @@ pub async fn print(State(state): State<Arc<AppState>>, Json(mut doc): Json<Docum
         Err(e) => eprintln!("(failed to serialize document for logging: {})", e),
     }
 
-    let print_data = doc.build();
+    let print_data = doc.build_with_config(&state.config.printer_config);
     let device_path = state.config.device_path.clone();
 
     let print_result = tokio::task::spawn_blocking(move || {

@@ -57,6 +57,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::error::EstrellaError;
+use crate::printer::PrinterConfig;
 
 /// Default RFCOMM device path
 pub const DEFAULT_DEVICE: &str = "/dev/rfcomm0";
@@ -156,28 +157,28 @@ impl BluetoothTransport {
         Ok(())
     }
 
-    /// Send multiple independent print programs with pauses between them.
-    ///
-    /// Each program is sent completely, then the transport pauses for 1 second
-    /// to let the printer process it before sending the next. This prevents
-    /// buffer overflow during long prints with large graphics.
-    ///
-    /// ## Example
-    ///
-    /// ```ignore
-    /// use estrella::transport::bluetooth::BluetoothTransport;
-    /// use estrella::ir::Program;
-    ///
-    /// let programs: Vec<Program> = program.split_for_long_print();
-    /// let mut transport = BluetoothTransport::open("/dev/rfcomm0")?;
-    /// transport.send_programs(&programs)?;
-    /// ```
+    /// Send multiple independent print programs with pauses between them
+    /// using the default TSP650II configuration.
     pub fn send_programs(&mut self, programs: &[crate::ir::Program]) -> Result<(), EstrellaError> {
+        self.send_programs_with_config(programs, &PrinterConfig::TSP650II)
+    }
+
+    /// Send multiple independent print programs with pauses between them
+    /// compiled for a specific printer configuration.
+    ///
+    /// Each program is sent completely, then the transport pauses to let the
+    /// printer process it before sending the next. This prevents buffer
+    /// overflow during long prints with large graphics.
+    pub fn send_programs_with_config(
+        &mut self,
+        programs: &[crate::ir::Program],
+        config: &PrinterConfig,
+    ) -> Result<(), EstrellaError> {
         let total = programs.len();
         println!("[send_programs] Sending {} program(s) to printer", total);
 
         for (i, program) in programs.iter().enumerate() {
-            let bytes = program.to_bytes();
+            let bytes = program.to_bytes_with_config(config);
             println!(
                 "[send_programs] Job {}/{}: {} bytes",
                 i + 1,
