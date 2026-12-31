@@ -19,6 +19,6 @@
     "@playwright/test": "^1.66.1",
     "@preact/preset-vite": "^2.10.6",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   }
 }
